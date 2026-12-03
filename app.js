@@ -133,8 +133,9 @@
 
   // 주소 찾기 (카카오 우편번호 서비스, 무료)
   $("#findAddr").addEventListener("click", () => {
-    if (!window.daum?.Postcode) return alert("주소 검색을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.");
-    new daum.Postcode({
+        const Postcode = window.kakao?.Postcode || window.daum?.Postcode;
+    if (!Postcode) return alert("주소 검색을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.");
+    new Postcode({
       oncomplete(data) {
         form.zip.value = data.zonecode;
         form.address.value = data.roadAddress || data.jibunAddress;
