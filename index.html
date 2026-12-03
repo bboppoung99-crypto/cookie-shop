@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>크리스마스 쿠키 주문</title>
+  <meta name="description" content="크리스마스 한정 수제 쿠키 주문" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Gowun+Dodum&family=Jua&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="snow" aria-hidden="true"></div>
+
+  <header class="hero">
+    <p class="shop-name" id="shopName"></p>
+    <h1 id="seasonTitle"></h1>
+    <p class="subtitle" id="seasonSubtitle"></p>
+    <p class="period" id="orderPeriod"></p>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="shop" role="tab">① 쿠키 고르기</button>
+    <button class="tab" data-tab="order" role="tab">② 주문하기</button>
+    <button class="tab" data-tab="track" role="tab">③ 배송 조회</button>
+  </nav>
+
+  <div id="demoBanner" class="demo-banner" hidden>
+    데모 모드 · 주문이 이 브라우저에만 저장돼요 (config.js 의 API_URL 을 설정하면 실제 주문이 시트에 저장됩니다)
+  </div>
+
+  <main>
+    <!-- ① 쿠키 고르기 -->
+    <section id="tab-shop" class="panel active">
+      <div id="productList" class="products"></div>
+
+      <div class="card summary">
+        <h2>총 금액 확인</h2>
+        <div class="row"><span>상품 금액</span><span id="sumSubtotal">0원</span></div>
+        <div class="row"><span>배송비</span><span id="sumShipping">3,500원</span></div>
+        <p class="note">(10만원 이상 무료 배송)</p>
+        <p class="note muted">제주도는 배송비 4,500원 · 주소 입력 후 최종 확정돼요</p>
+        <div class="row total"><span>예상 결제 금액</span><span id="sumTotal">0원</span></div>
+      </div>
+    </section>
+
+    <!-- ② 주문하기 -->
+    <section id="tab-order" class="panel">
+      <div class="card">
+        <h2>주문 상품</h2>
+        <ul id="orderItems" class="order-items"></ul>
+        <div class="row"><span>상품 금액</span><span id="oSubtotal">0원</span></div>
+        <div class="row"><span>배송비</span><span id="oShipping">0원</span></div>
+        <p class="note">(10만원 이상 무료 배송)</p>
+        <div class="row total"><span>총 입금 금액</span><span id="oTotal">0원</span></div>
+      </div>
+
+      <form id="orderForm" class="card" novalidate>
+        <h2>주문자 정보</h2>
+        <label>이름 (입금자 성명)
+          <input name="name" required maxlength="20" placeholder="입금하실 분의 이름과 똑같이 적어주세요" autocomplete="name" />
+        </label>
+        <label>전화번호
+          <input name="phone" required inputmode="numeric" maxlength="13" placeholder="010-1234-5678" autocomplete="tel" />
+        </label>
+        <label>주소</label>
+        <div class="addr-row">
+          <input name="zip" placeholder="우편번호" readonly required />
+          <button type="button" class="btn small" id="findAddr">주소 찾기</button>
+        </div>
+        <input name="address" placeholder="주소 찾기 버튼을 눌러주세요" readonly required />
+        <input name="addressDetail" placeholder="상세 주소 (동/호수)" maxlength="100" />
+
+        <label>입금 계좌</label>
+        <div class="bank">
+          <div>
+            <strong id="bankName"></strong> <span id="bankNumber"></span><br />
+            <small>예금주 <span id="bankHolder"></span></small>
+          </div>
+          <button type="button" class="btn small ghost" id="copyBank">복사</button>
+        </div>
+
+        <label>요청 사항
+          <textarea name="request" rows="3" maxlength="300" placeholder="선물 포장, 메시지 카드 문구 등"></textarea>
+        </label>
+
+        <p class="notice">주문 후 <b><span class="depositHours">1</span>시간 안에</b> 입금해 주세요. 입금이 확인되면 주문이 확정돼요.</p>
+        <p id="formError" class="error" hidden></p>
+        <button type="submit" class="btn primary wide" id="submitOrder">주문하기</button>
+      </form>
+
+      <div id="orderDone" class="card done" hidden>
+        <div class="done-icon">🎁</div>
+        <h2>주문이 접수되었어요!</h2>
+        <p>주문번호 <b id="doneId"></b></p>
+        <div class="bank">
+          <div>
+            <strong id="doneBank"></strong><br />
+            <small>입금자명 <b id="doneName"></b> · 금액 <b id="doneTotal"></b></small>
+          </div>
+          <button type="button" class="btn small ghost" id="copyBank2">복사</button>
+        </div>
+        <p class="notice">주문 후 <b><span class="depositHours">1</span>시간 안에</b> 입금해 주세요. 입금이 확인되면 주문이 확정돼요.</p>
+        <p class="muted small">입금자명과 금액이 주문 내용과 정확히 같아야 자동으로 확인돼요.</p>
+        <button type="button" class="btn wide" id="newOrder">처음으로</button>
+      </div>
+    </section>
+
+    <!-- ③ 배송 조회 -->
+    <section id="tab-track" class="panel">
+      <form id="trackForm" class="card" novalidate>
+        <h2>송장번호 확인</h2>
+        <label>이름
+          <input name="name" required maxlength="20" placeholder="주문 시 입력한 이름" />
+        </label>
+        <label>전화번호
+          <input name="phone" required inputmode="numeric" maxlength="13" placeholder="010-1234-5678" />
+        </label>
+        <p id="trackError" class="error" hidden></p>
+        <button type="submit" class="btn primary wide">조회하기</button>
+      </form>
+      <div id="trackResult"></div>
+
+      <a class="card logen" id="logenLink" target="_blank" rel="noopener">
+        <span>🚚</span>
+        <div><strong>로젠택배 배송조회</strong><br /><small>송장번호를 복사해서 조회해 주세요</small></div>
+        <span class="arrow">›</span>
+      </a>
+    </section>
+  </main>
+
+  <!-- 쿠키 고르기 하단 바 -->
+  <div class="cart-bar" id="cartBar">
+    <div>
+      <div class="cart-count" id="cartCount">쿠키 0개 담음</div>
+      <div class="cart-price" id="cartPrice">0원</div>
+    </div>
+    <button class="btn primary" id="goOrder">주문하기</button>
+  </div>
+
+  <footer>© <span id="footerShop"></span></footer>
+
+  <script src="https://t1.daumcdn.net/mapjsapi/bundle/postcode/prod/postcode.v2.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,236 @@
+/**
+ * 쿠키샵 주문 서버 (Google Apps Script, 무료)
+ *
+ *  - 주문 접수 → [주문목록] 시트에 '입금대기'로 기록
+ *  - 폰에서 입금 알림 전달 → 이름+금액이 같은 주문을 '입금확인'으로 바꾸고
+ *    [입금확정] 시트에 주문 순서대로 정리
+ *  - 배송 조회 → 이름+전화번호로 주문 상태/송장번호 반환
+ *
+ * 설치 방법은 README.md 를 참고하세요.
+ */
+
+// ⚠️ config.js 의 products 와 id·가격을 똑같이 맞춰주세요. (금액은 서버 기준으로 계산됩니다)
+const PRODUCTS = {
+  gingerbread: { name: '진저브레드맨 쿠키', price: 3500 },
+  tree:        { name: '트리 아이싱 쿠키', price: 4000 },
+  snowman:     { name: '눈사람 쿠키', price: 4000 },
+  santa:       { name: '산타 쿠키', price: 4500 },
+  snowball:    { name: '스노우볼 쿠키 (6개입)', price: 6500 },
+  giftbox:     { name: '크리스마스 선물 박스', price: 28000 },
+};
+
+const SHIPPING = { base: 3500, jeju: 4500, freeOver: 100000 };
+const TZ = 'Asia/Seoul';
+
+const ORDER_SHEET = '주문목록';
+const CONFIRM_SHEET = '입금확정';
+const LOG_SHEET = '입금알림로그';
+
+const ORDER_HEADERS = ['주문번호', '주문일시', '상태', '이름(입금자)', '전화번호', '우편번호', '주소',
+  '주문상품', '수량합계', '상품금액', '배송비', '총금액', '요청사항', '입금확인일시', '송장번호'];
+const COL = Object.fromEntries(ORDER_HEADERS.map((h, i) => [h, i])); // 0-based
+
+const CONFIRM_HEADERS = ['순번', '주문번호', '주문일시', '입금확인일시', '이름(입금자)', '전화번호', '우편번호',
+  '주소', '주문상품', '수량합계', '총금액', '요청사항'];
+
+/* ============ 최초 1회 실행: 시트 + 비밀키 만들기 ============ */
+function setup() {
+  const ss = SpreadsheetApp.getActive();
+  ensureSheet_(ss, ORDER_SHEET, ORDER_HEADERS);
+  ensureSheet_(ss, CONFIRM_SHEET, CONFIRM_HEADERS);
+  ensureSheet_(ss, LOG_SHEET, ['수신일시', '알림 내용', '결과']);
+
+  const props = PropertiesService.getScriptProperties();
+  let token = props.getProperty('DEPOSIT_TOKEN');
+  if (!token) {
+    token = Utilities.getUuid().replace(/-/g, '');
+    props.setProperty('DEPOSIT_TOKEN', token);
+  }
+  Logger.log('입금 알림용 비밀키(DEPOSIT_TOKEN): ' + token);
+}
+
+function ensureSheet_(ss, name, headers) {
+  let sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold').setBackground('#f3e9dc');
+  sh.setFrozenRows(1);
+  return sh;
+}
+
+/* ============ 웹 요청 처리 ============ */
+function doGet() {
+  return json_({ ok: true, message: '쿠키샵 서버가 동작 중이에요.' });
+}
+
+function doPost(e) {
+  try {
+    const body = JSON.parse(e.postData.contents);
+    switch (body.action) {
+      case 'order':   return json_(createOrder_(body));
+      case 'track':   return json_(track_(body));
+      case 'deposit': return json_(deposit_(body));
+      default:        return json_({ ok: false, error: '알 수 없는 요청이에요.' });
+    }
+  } catch (err) {
+    return json_({ ok: false, error: String(err && err.message || err) });
+  }
+}
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+/* ============ 주문 ============ */
+function createOrder_(b) {
+  const name = String(b.name || '').trim().slice(0, 20);
+  const phone = digits_(b.phone);
+  const zip = digits_(b.zip);
+  const address = (String(b.address || '') + ' ' + String(b.addressDetail || '')).trim().slice(0, 200);
+  const request = String(b.request || '').trim().slice(0, 300);
+  if (!name) throw new Error('이름을 입력해 주세요.');
+  if (!/^01\d{8,9}$/.test(phone)) throw new Error('전화번호를 확인해 주세요.');
+  if (!zip || !b.address) throw new Error('주소를 입력해 주세요.');
+  if (!Array.isArray(b.items) || !b.items.length) throw new Error('담은 쿠키가 없어요.');
+
+  let subtotal = 0, qtySum = 0;
+  const lines = b.items.map(function (it) {
+    const p = PRODUCTS[it.id];
+    const qty = Math.floor(Number(it.qty));
+    if (!p) throw new Error('상품 정보가 바뀌었어요. 새로고침 후 다시 주문해 주세요.');
+    if (!(qty >= 1 && qty <= 99)) throw new Error('수량을 확인해 주세요.');
+    subtotal += p.price * qty;
+    qtySum += qty;
+    return p.name + ' ×' + qty;
+  });
+  const jeju = isJeju_(zip, b.address);
+  const shipping = subtotal >= SHIPPING.freeOver ? 0 : (jeju ? SHIPPING.jeju : SHIPPING.base);
+  const total = subtotal + shipping;
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = SpreadsheetApp.getActive().getSheetByName(ORDER_SHEET);
+    const orderId = 'X' + String(sh.getLastRow()).padStart(4, '0'); // 접수 순서대로 X0001, X0002 …
+    sh.appendRow([orderId, new Date(), '입금대기', name, "'" + formatPhone_(phone), "'" + zip, address,
+      lines.join(', '), qtySum, subtotal, shipping, total, request, '', '']);
+    return { ok: true, orderId: orderId, total: total, shipping: shipping };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function isJeju_(zip, address) {
+  const z = parseInt(zip, 10);
+  return (z >= 63000 && z <= 63644) || /^\s*제주/.test(String(address || ''));
+}
+
+/* ============ 배송 조회 ============ */
+function track_(b) {
+  const name = String(b.name || '').trim();
+  const phone = digits_(b.phone);
+  if (!name || phone.length < 10) throw new Error('이름과 전화번호를 입력해 주세요.');
+  const rows = SpreadsheetApp.getActive().getSheetByName(ORDER_SHEET).getDataRange().getValues().slice(1);
+  const orders = rows
+    .filter(function (r) { return String(r[COL['이름(입금자)']]).trim() === name && digits_(r[COL['전화번호']]) === phone; })
+    .reverse()
+    .map(function (r) {
+      const tracking = String(r[COL['송장번호']] || '').trim();
+      return {
+        orderId: r[COL['주문번호']],
+        date: fmt_(r[COL['주문일시']]),
+        status: tracking ? '발송완료' : r[COL['상태']],
+        items: r[COL['주문상품']],
+        total: r[COL['총금액']],
+        tracking: tracking,
+      };
+    });
+  return { ok: true, orders: orders };
+}
+
+/* ============ 입금 알림 → 자동 입금확인 ============ */
+// 폰 자동화 앱이 보내는 형식: { action:'deposit', token:'비밀키', text:'[입금] 35,000원 홍길동 ...' }
+function deposit_(b) {
+  const token = PropertiesService.getScriptProperties().getProperty('DEPOSIT_TOKEN');
+  if (!token || b.token !== token) throw new Error('인증 실패');
+  const text = String(b.text || '');
+  const result = matchDeposit_(text);
+  SpreadsheetApp.getActive().getSheetByName(LOG_SHEET).appendRow([new Date(), text, result.message]);
+  return { ok: true, matched: result.matched, message: result.message };
+}
+
+function matchDeposit_(text) {
+  const flat = text.replace(/\s+/g, '');
+  // 알림 속 금액 후보 (35,000원 / 35000원 / 35,000)
+  const amounts = {};
+  (text.match(/\d{1,3}(?:,\d{3})+|\d+(?=\s*원)/g) || []).forEach(function (s) { amounts[Number(s.replace(/,/g, ''))] = true; });
+  if (!/입금|받|보냈/.test(text)) return { matched: false, message: '입금 알림이 아님' };
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = SpreadsheetApp.getActive().getSheetByName(ORDER_SHEET);
+    const data = sh.getDataRange().getValues();
+    for (let i = 1; i < data.length; i++) { // 가장 먼저 들어온 주문부터
+      const r = data[i];
+      const name = String(r[COL['이름(입금자)']]).replace(/\s+/g, '');
+      if (r[COL['상태']] === '입금대기' && name && flat.indexOf(name) !== -1 && amounts[Number(r[COL['총금액']])]) {
+        confirmRow_(sh, i + 1);
+        return { matched: true, message: '입금확인: ' + r[COL['주문번호']] };
+      }
+    }
+    return { matched: false, message: '일치하는 주문 없음 → 직접 확인 필요' };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// 주문 1건을 입금확인 처리하고 [입금확정] 시트에 주문 순서대로 정리
+function confirmRow_(sh, rowNum) {
+  const now = new Date();
+  sh.getRange(rowNum, COL['상태'] + 1).setValue('입금확인');
+  sh.getRange(rowNum, COL['입금확인일시'] + 1).setValue(now);
+  const r = sh.getRange(rowNum, 1, 1, ORDER_HEADERS.length).getValues()[0];
+
+  const cs = SpreadsheetApp.getActive().getSheetByName(CONFIRM_SHEET);
+  cs.appendRow(['', r[COL['주문번호']], r[COL['주문일시']], now, r[COL['이름(입금자)']],
+    "'" + r[COL['전화번호']], "'" + r[COL['우편번호']], r[COL['주소']], r[COL['주문상품']],
+    r[COL['수량합계']], r[COL['총금액']], r[COL['요청사항']]]);
+
+  // 주문일시 순으로 정렬하고 순번 다시 매기기
+  const n = cs.getLastRow() - 1;
+  if (n > 0) {
+    cs.getRange(2, 1, n, CONFIRM_HEADERS.length).sort({ column: 3, ascending: true });
+    const seq = [];
+    for (let k = 1; k <= n; k++) seq.push([k]);
+    cs.getRange(2, 1, n, 1).setValues(seq);
+  }
+}
+
+/* ============ 시트 메뉴 (자동 확인이 안 된 입금 수동 처리) ============ */
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('🍪 쿠키샵')
+    .addItem('선택한 주문 입금확인 처리', 'confirmSelected')
+    .addToUi();
+}
+
+function confirmSelected() {
+  const ui = SpreadsheetApp.getUi();
+  const sh = SpreadsheetApp.getActiveSheet();
+  if (sh.getName() !== ORDER_SHEET) return ui.alert('[' + ORDER_SHEET + '] 시트에서 주문 행을 선택해 주세요.');
+  const row = sh.getActiveRange().getRow();
+  if (row < 2) return ui.alert('주문 행을 선택해 주세요.');
+  const status = sh.getRange(row, COL['상태'] + 1).getValue();
+  if (status !== '입금대기') return ui.alert('이 주문은 이미 "' + status + '" 상태예요.');
+  confirmRow_(sh, row);
+  ui.alert(sh.getRange(row, 1).getValue() + ' 주문을 입금확인 처리했어요.');
+}
+
+/* ============ 테스트용 (편집기에서 실행해 보세요) ============ */
+function testDeposit() {
+  Logger.log(matchDeposit_('[카카오뱅크] 입금 7,500원 홍길동 잔액 100,000원'));
+}
+
+/* ============ 도우미 ============ */
+function digits_(s) { return String(s == null ? '' : s).replace(/\D/g, ''); }
+function formatPhone_(d) { return d.length === 11 ? d.replace(/(\d{3})(\d{4})(\d{4})/, '$1-$2-$3') : d.replace(/(\d{3})(\d{3})(\d{4})/, '$1-$2-$3'); }
+function fmt_(d) { return d instanceof Date ? Utilities.formatDate(d, TZ, 'yyyy.MM.dd HH:mm') : String(d); }
